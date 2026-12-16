@@ -1,3 +1,10 @@
+## v1.1.1 (2026-12-16)
+
+### Perf
+
+- dispatch without a task per message
+- **layers**: sweep the in-memory layer only when something can expire, and copy a group message once
+
 ## v1.1.0 (2025-12-13)
 
 ### Feat
