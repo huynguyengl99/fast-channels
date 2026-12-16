@@ -5,19 +5,19 @@ and testing purposes that stores all data in process memory.
 """
 
 import asyncio
+import marshal
 import random
 import string
 import time
-from asyncio import Task
 from copy import deepcopy
-from typing import Any, TypeAlias
+from typing import TypeAlias
 
 from fast_channels.exceptions import ChannelFull
 from fast_channels.type_defs import ChannelCapacityDict, ChannelMessage
 
 from .base import BaseChannelLayer
 
-InMemoryQueueData: TypeAlias = tuple[float, ChannelMessage]
+InMemoryQueueData: TypeAlias = tuple[float, bytes | ChannelMessage]
 InMemoryGroups: TypeAlias = dict[str, dict[str, float]]
 
 
@@ -49,6 +49,7 @@ class InMemoryChannelLayer(BaseChannelLayer):
         self.channels: dict[str, asyncio.Queue[InMemoryQueueData]] = {}
         self.groups: InMemoryGroups = {}
         self.group_expiry: float = group_expiry
+        self._sweep_at: float = float("inf")
 
     # Channel layer API
     extensions = ["groups", "flush"]
@@ -71,14 +72,30 @@ class InMemoryChannelLayer(BaseChannelLayer):
         # name in message
         assert "__asgi_channel__" not in message
 
-        queue = self.channels.setdefault(
-            channel, asyncio.Queue(maxsize=self.get_capacity(channel))
-        )
-        # Add message
+        self._put(channel, time.time() + self.expiry, self._pack(message))
+
+    @staticmethod
+    def _pack(message: ChannelMessage) -> bytes | ChannelMessage:
+        """Copy a message, as bytes when it holds only plain values."""
         try:
-            queue.put_nowait((time.time() + self.expiry, deepcopy(message)))
+            return marshal.dumps(message)  # type: ignore[arg-type]  # pyright: ignore
+        except ValueError:
+            return deepcopy(message)
+
+    def _put(
+        self, channel: str, expires: float, packed: bytes | ChannelMessage
+    ) -> None:
+        """Queue a packed message, raising ChannelFull at capacity."""
+        queue = self.channels.get(channel)
+        if queue is None:
+            queue = self.channels[channel] = asyncio.Queue(
+                maxsize=self.get_capacity(channel)
+            )
+        try:
+            queue.put_nowait((expires, packed))
         except asyncio.QueueFull:
             raise ChannelFull(channel) from None
+        self._sweep_at = min(self._sweep_at, expires)
 
     async def receive(self, channel: str) -> ChannelMessage:
         """
@@ -95,19 +112,22 @@ class InMemoryChannelLayer(BaseChannelLayer):
         self.require_valid_channel_name(channel)
         self._clean_expired()
 
-        queue = self.channels.setdefault(
-            channel,
-            asyncio.Queue[InMemoryQueueData](maxsize=self.get_capacity(channel)),
-        )
+        queue = self.channels.get(channel)
+        if queue is None:
+            queue = self.channels[channel] = asyncio.Queue[InMemoryQueueData](
+                maxsize=self.get_capacity(channel)
+            )
 
         # Do a plain direct receive
         try:
-            _, message = await queue.get()
+            _, packed = await queue.get()
         finally:
-            if queue.empty():
-                self.channels.pop(channel, None)
+            if queue.empty() and self.channels.get(channel) is queue:
+                del self.channels[channel]
 
-        return message
+        if isinstance(packed, bytes):
+            return marshal.loads(packed)  # type: ignore[no-any-return]
+        return packed
 
     async def new_channel(self, prefix: str = "specific.") -> str:
         """
@@ -131,10 +151,14 @@ class InMemoryChannelLayer(BaseChannelLayer):
         Goes through all messages and groups and removes those that are expired.
         Any channel with an expired message is removed from all groups.
         """
+        now = time.time()
+        if now < self._sweep_at:
+            return
+
         # Channel cleanup
         for channel, queue in list(self.channels.items()):
             # See if it's expired
-            while not queue.empty() and queue._queue[0][0] < time.time():  # type: ignore[attr-defined]
+            while not queue.empty() and queue._queue[0][0] < now:  # type: ignore[attr-defined]
                 queue.get_nowait()
                 # Any removal prompts group discard
                 self._remove_from_groups(channel)
@@ -143,7 +167,7 @@ class InMemoryChannelLayer(BaseChannelLayer):
                     self.channels.pop(channel, None)
 
         # Group Expiration
-        timeout = int(time.time()) - self.group_expiry
+        timeout = int(now) - self.group_expiry
         for channels in self.groups.values():
             for name, timestamp in list(channels.items()):
                 # If join time is older than group_expiry
@@ -152,11 +176,29 @@ class InMemoryChannelLayer(BaseChannelLayer):
                     # Delete from group
                     channels.pop(name, None)
 
+        self._sweep_at = self._next_expiry()
+
+    def _next_expiry(self) -> float:
+        """The earliest time a queued message or a membership can expire."""
+        heads: list[float] = [
+            queue._queue[0][0]  # type: ignore[attr-defined]
+            for queue in self.channels.values()
+            if not queue.empty()
+        ]
+        joins = [
+            timestamp + self.group_expiry
+            for channels in self.groups.values()
+            for timestamp in channels.values()
+            if timestamp
+        ]
+        return min(heads + joins, default=float("inf"))
+
     # Flush extension
     async def flush(self) -> None:
         """Clear all channels and groups from memory."""
         self.channels = {}
         self.groups = {}
+        self._sweep_at = float("inf")
 
     async def close(self) -> None:
         """Close the channel layer (no-op for in-memory implementation)."""
@@ -186,8 +228,9 @@ class InMemoryChannelLayer(BaseChannelLayer):
         self.require_valid_group_name(group)
         self.require_valid_channel_name(channel)
         # Add to group dict
-        self.groups.setdefault(group, {})
-        self.groups[group][channel] = time.time()
+        now = time.time()
+        self.groups.setdefault(group, {})[channel] = now
+        self._sweep_at = min(self._sweep_at, now + self.group_expiry)
 
     async def group_discard(self, group: str, channel: str) -> None:
         """Remove a channel from a group.
@@ -221,13 +264,17 @@ class InMemoryChannelLayer(BaseChannelLayer):
         # Run clean
         self._clean_expired()
 
-        # Send to each channel
-        ops: list[Task[Any]] = []
-        if group in self.groups:
-            for channel in self.groups[group].keys():
-                ops.append(asyncio.create_task(self.send(channel, message)))
-        for send_result in asyncio.as_completed(ops):
+        channels = self.groups.get(group)
+        if not channels:
+            return
+        assert "__asgi_channel__" not in message
+
+        # One copy serves the whole group; each receiver unpacks its own.
+        expires = time.time() + self.expiry
+        packed = self._pack(message)
+        shared = isinstance(packed, bytes)
+        for channel in list(channels):
             try:
-                await send_result
+                self._put(channel, expires, packed if shared else deepcopy(packed))
             except ChannelFull:
                 pass

@@ -200,3 +200,69 @@ async def test_expiry_multi():
 
     # Channel should be cleaned up.
     assert len(channel_layer.channels) == 0
+
+
+@pytest.mark.asyncio
+async def test_group_receivers_get_separate_copies():
+    channel_layer = InMemoryChannelLayer()
+    await channel_layer.group_add("copies", "copy-1")
+    await channel_layer.group_add("copies", "copy-2")
+    sent = {"type": "test.message", "items": [1, 2]}
+    await channel_layer.group_send("copies", sent)
+
+    first = await channel_layer.receive("copy-1")
+    first["items"].append(3)
+    second = await channel_layer.receive("copy-2")
+
+    assert second == {"type": "test.message", "items": [1, 2]}
+    assert sent == {"type": "test.message", "items": [1, 2]}
+
+
+@pytest.mark.asyncio
+async def test_message_with_objects_is_copied():
+    class Tag:
+        def __init__(self, names):
+            self.names = names
+
+    channel_layer = InMemoryChannelLayer()
+    await channel_layer.group_add("objects", "object-1")
+    await channel_layer.group_add("objects", "object-2")
+    tag = Tag(["a"])
+    await channel_layer.group_send("objects", {"type": "test.message", "tag": tag})
+    await channel_layer.send("object-1", {"type": "test.message", "tag": tag})
+
+    first = await channel_layer.receive("object-1")
+    second = await channel_layer.receive("object-2")
+    direct = await channel_layer.receive("object-1")
+
+    received = [first["tag"], second["tag"], direct["tag"]]
+    assert all(isinstance(item, Tag) and item.names == ["a"] for item in received)
+    assert len({id(item) for item in [tag, *received]}) == 4
+
+
+@pytest.mark.asyncio
+async def test_expiry_after_a_sweep_found_nothing():
+    channel_layer = InMemoryChannelLayer(expiry=0.1)
+    await channel_layer.send("sweep-1", {"type": "test.message"})
+    await channel_layer.receive("sweep-1")
+    await asyncio.sleep(0.15)
+    await channel_layer.group_send("nobody", {"type": "test.message"})
+
+    await channel_layer.group_add("sweepers", "sweep-2")
+    await channel_layer.send("sweep-2", {"type": "test.message"})
+    await asyncio.sleep(0.15)
+    await channel_layer.group_send("sweepers", {"type": "test.message"})
+
+    assert "sweep-2" not in channel_layer.channels
+    assert channel_layer.groups == {"sweepers": {}}
+
+
+@pytest.mark.asyncio
+async def test_group_expiry_still_ends_memberships():
+    channel_layer = InMemoryChannelLayer(group_expiry=1)
+    await channel_layer.group_add("short", "short-1")
+    await asyncio.sleep(2.1)
+    await channel_layer.group_send("short", {"type": "test.message"})
+
+    assert channel_layer.groups == {"short": {}}
+    assert "short-1" not in channel_layer.channels
