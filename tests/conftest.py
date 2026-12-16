@@ -5,6 +5,7 @@ import pytest
 import pytest_asyncio
 from fast_channels.layers import (
     InMemoryChannelLayer,
+    get_channel_layer,
     register_channel_layer,
     unregister_channel_layer,
 )
@@ -43,3 +44,9 @@ async def redis_layer(wid, get_redis_host):
 
 def pytest_configure():
     register_channel_layer("inmemory", InMemoryChannelLayer())
+
+
+@pytest_asyncio.fixture(autouse=True)
+async def clean_inmemory_layer():
+    yield
+    await get_channel_layer("inmemory").flush()
