@@ -23,21 +23,25 @@ async def await_many_dispatch(
         consumer_callables: List of async callables to await on.
         dispatch: Function to call with results as they come in.
     """
-    # Call all callables, and ensure all return types are Futures
-    tasks = [
-        asyncio.ensure_future(consumer_callable())
-        for consumer_callable in consumer_callables
-    ]
-    try:
+    if len(consumer_callables) == 1:
+        receive = consumer_callables[0]
         while True:
-            # Wait for any of them to complete
-            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
-            # Find the completed one(s), yield results, and replace them
-            for i, task in enumerate(tasks):
-                if task.done():
-                    result = task.result()
-                    await dispatch(result)
-                    tasks[i] = asyncio.ensure_future(consumer_callables[i]())
+            await dispatch(await receive())
+
+    lock = asyncio.Lock()
+
+    async def pump(receive: ASGIReceiveCallable) -> None:
+        """Dispatch one source's messages, one at a time across sources."""
+        while True:
+            message = await receive()
+            async with lock:
+                await dispatch(message)
+
+    tasks = [asyncio.ensure_future(pump(receive)) for receive in consumer_callables]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
     finally:
         # Make sure we clean up tasks on exit
         for task in tasks:
